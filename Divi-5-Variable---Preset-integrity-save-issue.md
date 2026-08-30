@@ -13,6 +13,37 @@ This is not a display bug. The stored data is inconsistent, and it stays inconsi
 
 ## Scope — colors and variables both, but they fail differently
 
+**They are not the same thing and they do not share a code path.** Global colors and global variables
+are separate stores with separate schemas, separate endpoints and separate write functions:
+
+| | global colors | global variables |
+|---|---|---|
+| stored at | `et_divi` → `et_global_data` → `global_colors` | option `et_divi_global_variables` |
+| id prefix | `gcid-` | `gvid-` |
+| value key | `color` | `value` |
+| other keys | `folder`, `usedInPosts` | `variableType` |
+| written by | `GlobalData::set_global_colors()` | `GlobalData::set_global_variables()` |
+| endpoint | `POST /divi/v1/global-data/global-colors` | `POST /divi/v1/global-data/global-variables` |
+
+**"Variables" covers six types, all of them in that one option**: `numbers`, `strings`, `images`,
+`links`, `fonts` and `gradients`. Colors are deliberately *not* one of them —
+`sanitize_global_variables_data()` accepts only those six and silently drops a `colors` key passed to
+it.
+
+### The blast radius is the whole collection, not one item
+
+`set_global_variables()` writes the entire `global_variables` option with no merge. So a save that
+arrives without an item does not lose *that item* — it loses **everything missing from the payload,
+across all six types, in one write.** There is no per-type or per-item granularity anywhere in the
+path.
+
+On one real site this option holds **235 variables in a single row** — 99 numbers, 64 links, 41
+fonts, 27 strings and 4 images. A single stale or partial payload replaces all of it.
+
+Colors do not have this exposure, because `set_global_colors()` merges — **except when the store is
+currently empty**, which is exactly the state a new site is in.
+
+
 The underlying shape is the same for both: **the data and the thing that references it are written by
 different requests, and nothing enforces that the data lands first.** But the two are not equally
 exposed, and the observed damage is not evenly spread.
@@ -30,9 +61,10 @@ sandbox with 285 references and heavy variable use, which is the strongest singl
 
 **So the variables path has strictly weaker protection in code, yet colors are where the damage shows
 up.** The likely reason is simply that colors are used far more, and that a color is commonly created
-mid-flow while a variable is usually created deliberately in its own manager. A separately measured
-case does exist for variables: a global number variable created through the UI reported success and
-never appeared in `et_divi_global_variables`; an identical one created minutes later saved normally.
+mid-flow while a variable is usually created deliberately in its own manager. A separately measured case does exist for variables, and it was a **number**: created through the
+UI, reported as saved, and never present in `et_divi_global_variables`. An identical number
+variable created minutes later saved normally. Nothing about that failure is specific to numbers —
+all six types share the one option and the one write function.
 
 **There also appear to be two distinct causes, and only the first is proven here.** The reproduction
 and timeline below cover the save race. Separately, several sites carry dangling ids in *post
@@ -227,6 +259,8 @@ observed.
 1. **Give `set_global_variables()` a return value** and have the controller report a real failure
    instead of `response_success()` unconditionally.
 2. **Merge rather than replace in `set_global_variables()`**, matching `set_global_colors()`.
+   This is the highest-value change of the five: as written, one stale payload can drop every
+   variable of every type in a single write, and sites accumulate hundreds of them in that one row.
 3. **Remove the `! empty(...)` condition** from the colors merge branch so the first write on a new
    site merges like every other write.
 4. **Enforce referential integrity on preset save** — if an incoming preset references a `gcid-` or
