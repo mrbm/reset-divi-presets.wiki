@@ -11,6 +11,22 @@ This is not a display bug. The stored data is inconsistent, and it stays inconsi
 
 ---
 
+## What the user is doing, and what is happening underneath
+
+The failures below are invisible from the UI, and the reason is that **what the person at the
+keyboard thinks they are doing does not line up with which code path runs.** Three places that
+diverge, because every symptom in this report comes from one of them:
+
+| what the user thinks | what actually happens |
+|---|---|
+| "I'm creating a color" (first one on this site) vs "I'm changing a color" (every time after) — two intentions, both called saving | **Two different branches.** `set_global_colors()` REPLACES when the store is empty and MERGES when it is not. The riskier branch only ever runs on a new site — which is exactly where people create colors and presets in the same sitting |
+| "I made a color" and "I made a variable" feel like the same act | **Opposite behavior.** Every one of the 6 color actions posts to the server; **9 of the 10 variable actions post nothing at all** and wait for an explicit `SAVE_GLOBAL_VARIABLES`. There is a save step for variables and none for colors, and nothing on screen says so |
+| "I'm saving the one thing I just changed" | **The browser posts its entire store**, not a delta — `{global_colors: <all>}` or `{global_variables: <all>}` — from a snapshot taken when that tab loaded |
+
+None of these is signalled in the interface, and none of them is logged.
+
+---
+
 ## Scope — colors and variables both, but they fail differently
 
 **They are not the same thing and they do not share a code path.** Global colors and global variables
@@ -89,7 +105,7 @@ A preset save persists immediately. The colors save fires on its own separate tr
 is created in the builder and used in a preset before the colors request fires, the preset is stored
 with a `gcid-` reference to a color the server has never seen.**
 
-Three separate code paths then make the failure silent rather than loud.
+Four separate code paths then make the failure silent rather than loud.
 
 ---
 
@@ -110,6 +126,85 @@ On a site with no global colors yet:
 
 Doing the same sequence a second time often succeeds, because by then the colors request has fired
 for unrelated reasons. **That intermittency is the race, not a different bug.**
+
+---
+
+## ⚑ CLARIFICATION, added 2026-09-01 — "is the global color saved, or just created?"
+
+*Added in answer to a question from a Divi developer, and expanded the same day with evidence read
+out of the shipped 5.11.1 browser bundles. It does not change the report; it makes step 2 precise.*
+
+The question has two readings. **The same measured fact answers both**, so both are covered here.
+
+### Reading 1 — did the user complete a save, or only create the color and never save it?
+
+**There is no separate save step for a global color, so the two are the same act** — and this is
+the opposite of how global VARIABLES behave, which is worth stating because it is a fair source of
+confusion. Of the ten variable actions (`ADD_GLOBAL_VARIABLE`, `UPDATE_GLOBAL_VARIABLE`,
+`DELETE_GLOBAL_VARIABLE`, `UPDATE_GLOBAL_VARIABLE_ORDER`, `RESET_GLOBAL_VARIABLES`,
+`RESTORE_GLOBAL_VARIABLE`, …), **exactly one — `SAVE_GLOBAL_VARIABLES` — sends anything**; the other
+nine change the browser's copy and stop there. Every one of the six color actions sends.
+
+So for variables there IS a save the user can skip, and for colors there is not. The color is
+created in the Visual Builder's Global Colors UI, and that act is itself what dispatches
+`ADD_GLOBAL_COLOR`, which is what fires the POST to `/divi/v1/global-data/global-colors`. There is
+no confirm button, no dirty-state indicator for the colors store, and saving the page does not flush
+it. Nothing visible tells the user either way.
+
+**If there is a commit step in that UI that a user can skip, we have not found it — and that is the
+one thing worth telling us**, because it would move the defect rather than remove it. See the last
+subsection.
+
+### Reading 2 — is the failure on first creation, or on re-saving a color that already exists?
+
+**First creation, on a site whose color store was empty.** `gcid-vlv8h1vdq8` has never been in
+`et_divi['et_global_data']['global_colors']` at any point — it was not saved once and later lost, it
+was never there. And at 15:24:20 that site had **no global colors at all**: the only colors write it
+has ever received is at 17:50:55, two and a half hours later, for a different id.
+
+That is the state in which `set_global_colors()` takes its riskiest branch — the merge is skipped
+when the store is currently empty, so **the first write on a new site is a straight replace**. See
+"One additional note on `set_global_colors()`" below.
+
+### What the shipped client code says
+
+Read from `visual-builder/build/global-data.js` and `visual-builder/build/middleware.js`, 5.11.1:
+
+- **The colors POST is bound to exactly six actions** — `ADD_GLOBAL_COLOR`, `UPDATE_GLOBAL_COLOR`,
+  `UPDATE_GLOBAL_COLORS`, `UPDATE_GLOBAL_COLORS_USED_IN_POSTS`, `DELETE_GLOBAL_COLOR`,
+  `IMPORT_GLOBAL_COLORS`.
+- **Three other color actions fire no request at all** — `SET_GLOBAL_COLOR_PREVIEW_VALUE`,
+  `REMOVE_GLOBAL_COLOR_PREVIEW_VALUE`, `SET_IS_GLOBAL_COLOR_EDITING`. There is a color editing /
+  preview state that lives entirely in the browser and never reaches the server.
+- **The reducer runs before the effects.** The effects middleware is
+  `function(r){ var u = n[r.type], c = e(r); if (u) for (...) u[o](r,t); return c }` — `e(r)` is
+  `next(action)`. So a *completed* `ADD_GLOBAL_COLOR` posts a payload that does contain the new
+  color. **Ordering is not the failure on that path**, which narrows the possibilities rather than
+  widening them.
+- **`ADD_GLOBAL_COLOR`'s own reducer can drop the color while the POST still fires** — see path 4
+  in "Why it is silent" below.
+
+### What we still cannot say
+
+We did not have the browser Network panel open for the session that produced the evidence, so we
+cannot say from our own capture which of these happened:
+
+1. the create never reached `ADD_GLOBAL_COLOR` (editing/preview state only, no request at all),
+2. it did, and the reducer's guard dropped the color from the payload,
+3. it did, the POST fired, and the request failed and was swallowed by `.catch(console.log)`.
+
+**The report deliberately does not claim which, because all three produce the same end state and all
+three are unreported.** A preset was persisted through the presets endpoint holding a `gcid-` the
+colors endpoint had never received — and if the answer turns out to be (1), that is still the same
+defect, just relocated to the presets endpoint accepting a reference to a color that was never
+committed. **Suggested fix 4 — referential integrity on preset save — covers all three branches**,
+which is why we would rank it first alongside the `set_global_variables()` merge.
+
+**If it would help to narrow it further**, the decisive capture is: open the Network panel, filter on
+`global-data`, then run the five steps, and see whether a POST to
+`/divi/v1/global-data/global-colors` is made at all and whether the new `gcid-` is in its
+`global_colors` payload. We are happy to run that and report back. Note that it is only decisive for
+branch (1) — branches (2) and (3) are intermittent, so a run that succeeds proves nothing.
 
 ---
 
@@ -148,7 +243,60 @@ consistent. Nothing else differs between the two cases.
 
 ---
 
-## Why it is silent — three independent paths
+## A second, independent failure: two tabs, and the whole store is the payload
+
+**This does not depend on the race above, and it looks easier to hit.** Added 2026-09-01 after a
+question from a Divi developer prompted us to look at what the payload actually contains.
+
+### What the user does
+
+Leaves the builder open in one tab and opens the same site in a second. Or simply leaves a tab open
+while the data changes by any other route — another admin, an import, a plugin writing through PHP.
+
+### What happens underneath
+
+Both writers post the **entire collection**, read out of that tab's own store:
+
+```js
+// colors
+const s = ir(t.getState());        // ir = state.globalColors — all of them
+loggedFetch({ method: "POST", restRoute: "/divi/v1/global-data/global-colors",
+              data: { global_colors: s } }, true).catch(e => { console.log(e) })
+
+// variables
+const s = ns(r);                   // ns = state.globalVariables — all of them
+loggedFetch({ method: "POST", restRoute: "/divi/v1/global-data/global-variables",
+              data: { global_variables: s } }, true).catch(e => { console.log(e) })
+```
+
+Each tab's store is a snapshot from when that tab loaded. So:
+
+1. Tab A creates item **X** and posts `{existing…, X}`.
+2. Tab B never saw X. Its next save posts `{existing…, Y}` — **without X**.
+
+**Colors survive this, by accident rather than design:** `set_global_colors()` merges, so X is still
+there afterwards. *Except on the first-ever write*, where the merge is skipped and the replace
+branch runs.
+
+**Variables do not survive it.** `set_global_variables()` replaces the whole collection, so Tab B's
+stale snapshot **deletes X** — and everything else added since Tab B loaded. The controller reports
+success. Nothing is logged.
+
+### There is no validation anywhere in that path
+
+The variables write does not read what is stored before writing, does not compare, does not detect a
+lost item, and carries no version or timestamp that would let it recognise a stale writer. On one
+real site this option holds **235 variables in a single row**; one stale tab replaces all of them.
+
+**Not reproduced by us** — this is described from the code paths rather than run, and it should be
+sanity-checked. If it holds, it is a larger everyday risk than the race, because it requires nothing
+unusual from the user.
+
+**Fixing `set_global_variables()` to merge (suggested fix 2) closes it.**
+
+---
+
+## Why it is silent — four independent paths
 
 ### 1. `set_global_variables()` returns void and can bail without telling anyone
 
@@ -206,6 +354,26 @@ foreach ( $data as $id => $item_data ) {
 
 A color arriving without a `color` value is discarded while the rest of the payload saves.
 
+### 4. `ADD_GLOBAL_COLOR`'s reducer can drop the color while the POST still fires
+
+`includes/builder-5/visual-builder/build/global-data.js`
+
+```js
+case "ADD_GLOBAL_COLOR":
+  return ((e, t, r, s, n = "active") => {
+      if (isEmpty(t) || Q(t)) return e;        // state unchanged — the color is never added
+      const a = { id: r, color: t, status: n, lastUpdated: s, usedInPosts: [] };
+      return e.setIn(["globalColors", a.id], { ...a })
+  })(e, t.color, t.id, t.lastUpdated, t.status);
+```
+
+`Q(value)` is true when the value is itself a `--gcid-…` reference. The effects middleware runs the
+reducer first and the effect afterwards, so the POST still goes out on this action — carrying a
+`global_colors` payload that does **not** contain the color the user just created. The store is
+posted whole, so nothing about the request looks unusual.
+
+This is the one path where the request definitely fires and definitely omits the new color.
+
 ### And the client posts its whole store, not a delta
 
 `includes/builder-5/visual-builder/build/global-data.js`
@@ -221,6 +389,7 @@ is = (e, t) => {
 
 The response is discarded and failures go only to `console.log`. Combined with §2, a failed or
 never-fired colors save is invisible to the user.
+
 
 ---
 
@@ -243,6 +412,9 @@ observed.
 ---
 
 ## Impact
+
+- **Two tabs, or one stale tab, can delete every global variable on a site** — see the two-tab
+  section above. That path needs nothing unusual from the user and is not protected by anything.
 
 - A preset silently loses a color, and the loss is only visible by comparing the preset store against
   the colors store.
@@ -270,6 +442,25 @@ observed.
    depends on.
 
 Item 4 alone would turn this from silent corruption into an actionable error.
+
+---
+
+## What we read, and the limits of it
+
+We do not have Divi's source. Everything about the browser side of this report was read from the
+**minified production bundles** shipped with 5.11.1 — `visual-builder/build/global-data.js` and
+`visual-builder/build/middleware.js` — where identifiers are mangled and intent is inferred from
+structure. Two limits follow, and they bound the client-side claims:
+
+- We can say an action is absent from that store's **effect map**. We cannot say nothing elsewhere
+  in the application sends a request for it — a component could issue its own fetch, and that would
+  not be visible from where we looked.
+- We may have missed a path. Minified code does not advertise its callers.
+
+The server-side claims are not subject to this: `GlobalData.php` and `GlobalDataController.php` are
+plain PHP and were read directly. The stored-data claims are measurements of real database rows.
+
+**Read every client-side statement here as "what the shipped bundle appears to do".**
 
 ---
 
